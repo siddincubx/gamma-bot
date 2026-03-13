@@ -1,0 +1,11 @@
+{
+	"folders": [
+		{
+			"path": "../../gamma-agent-server"
+		},
+		{
+			"path": "."
+		}
+	],
+	"settings": {}
+}
