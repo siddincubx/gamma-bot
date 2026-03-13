@@ -3,7 +3,7 @@ import { App } from "@microsoft/teams.apps";
 import { LocalStorage } from "@microsoft/teams.common";
 import config from "./config";
 import { ManagedIdentityCredential } from "@azure/identity";
-import { sayHi, getProjectByConversation, generateProposal } from "./apiClient";
+import * as apiClient from "./apiClient";
 
 // Create storage for conversation history
 const storage = new LocalStorage();
@@ -60,6 +60,8 @@ interface ConversationState {
   lastProposalVersion?: number;
   lastProposalActivityId?: string;
   messagesSinceLastProposal: string[];
+  qaInitialized?: boolean;
+  lastAskMessageIndex?: number;
 }
 
 const getConversationState = (conversationId: string): ConversationState => {
@@ -111,11 +113,127 @@ app.on("message", async (context) => {
     return;
   }
 
+  // Link project command - manually link a project to this conversation for testing
+  if (text.startsWith("/link-project ")) {
+    const projectId = text.substring(14).trim();
+    
+    if (!projectId) {
+      await context.send("❌ Please provide a project ID.\n\nUsage: /link-project <project_id>");
+      return;
+    }
+    
+    try {
+      await context.send(`🔗 Linking project ${projectId} to this conversation...`);
+      
+      await apiClient.linkProject(projectId, conversationId);
+      
+      // Update state with the linked project
+      state.projectId = projectId;
+      state.messagesSinceLastProposal = [];
+      state.lastProposalVersion = undefined;
+      storage.set(conversationId, state);
+      
+      await context.send(`✅ Successfully linked project **${projectId}** to this conversation!\n\nYou can now use:\n- /show-proposal to view the latest proposal\n- /refine-proposal to generate a new version\n- /ask to query about the proposal`);
+      
+    } catch (error) {
+      console.error("Error linking project:", error);
+      await context.send(`❌ Failed to link project.\n\nError: ${error}`);
+    }
+    return;
+  }
+
+  // Show proposal command - display the latest proposal
+  if (text === "/show-proposal") {
+    try {
+      await context.send("🔄 Fetching latest proposal...");
+
+      // Lookup project_id for this conversation
+      if (!state.projectId) {
+        const projectId = await apiClient.getProjectByConversation(conversationId);
+        if (!projectId) {
+          await context.send(
+            "❌ No project is linked to this conversation.\n\n" +
+            "Use `/link-project <project_id>` to link a project, or initialize via the dashboard."
+          );
+          return;
+        }
+        state.projectId = projectId;
+        storage.set(conversationId, state);
+      }
+
+      // Fetch the latest proposal
+      const proposal = await apiClient.getLatestProposal(state.projectId);
+
+      // Update state with latest version
+      state.lastProposalVersion = proposal.version;
+      storage.set(conversationId, state);
+
+      // Format and send the proposal
+      const proposalMessage = 
+        `## 📄 Current Proposal (Version ${proposal.version})\n\n` +
+        `**Project ID:** ${proposal.project_id}\n` +
+        `**Last Updated:** ${new Date(proposal.timestamp).toLocaleString()}\n\n` +
+        `---\n\n` +
+        `${truncateContent(proposal.content, 4000)}\n\n` +
+        `---\n\n` +
+        `*Provide feedback in the chat, then use /refine-proposal to generate an updated version.*`;
+
+      await context.send(proposalMessage);
+
+    } catch (error) {
+      console.error("Error fetching proposal:", error);
+      await context.send(`❌ Failed to fetch proposal.\n\nError: ${error}`);
+    }
+    return;
+  }
+
+  // Ask command - query QA agent with project context
+  if (text.startsWith("/ask ")) {
+    const question = text.substring(5).trim();
+    
+    if (!question) {
+      await context.send("❌ Please provide a question after /ask");
+      return;
+    }
+    
+    if (!state.projectId) {
+      await context.send("❌ No project found. Please initialize a project first.");
+      return;
+    }
+    
+    try {
+      // Get only new messages since last /ask call
+      const lastIndex = state.lastAskMessageIndex ?? 0;
+      const newMessages = state.messagesSinceLastProposal.slice(lastIndex);
+      
+      // Call the QA endpoint
+      const result = await apiClient.askQuestion(
+        state.projectId,
+        question,
+        newMessages
+      );
+      
+      // Update the last ask message index
+      state.lastAskMessageIndex = state.messagesSinceLastProposal.length;
+      state.qaInitialized = true;
+      storage.set(conversationId, state);
+      
+      // Send the answer (truncated if needed)
+      const truncatedAnswer = truncateContent(result.answer, 4000);
+      await context.send(truncatedAnswer);
+      
+    } catch (error) {
+      console.error("Error processing /ask command:", error);
+      await context.send(`❌ Failed to process question.\n\nError: ${error}`);
+    }
+    return;
+  }
+
   // Health check command - test API connectivity
   if (text === "/hi") {
     try {
       await context.send("🔄 Checking connection to Proposal Agent...");
-      const response = await sayHi();
+      const response = await apiClient.sayHi();
       await context.send(`✅ ${response.message}\n\nStatus: ${response.status}`);
     } catch (error) {
       await context.send(`❌ Failed to connect to Proposal Agent API.\n\nError: ${error}`);
@@ -131,7 +249,7 @@ app.on("message", async (context) => {
       // Lookup project_id for this conversation
       if (!state.projectId) {
         // Try to fetch from API
-        const projectId = await getProjectByConversation(conversationId);
+        const projectId = await apiClient.getProjectByConversation(conversationId);
         if (!projectId) {
           await context.send(
             "❌ No project is linked to this conversation.\n\n" +
@@ -155,7 +273,7 @@ app.on("message", async (context) => {
       await context.send(`📝 Refining proposal with ${state.messagesSinceLastProposal.length} feedback message(s)...`);
 
       // Generate refined proposal
-      const proposal = await generateProposal(
+      const proposal = await apiClient.generateProposal(
         state.projectId,
         state.messagesSinceLastProposal,
         state.lastProposalVersion
